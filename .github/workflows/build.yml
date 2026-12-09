@@ -1,0 +1,83 @@
+name: build-win11-shell
+on:
+  workflow_dispatch:
+    inputs:
+      wine_ref:
+        description: "Branch/tag of brunodev85/wine-10.10-custom"
+        default: "main"
+  push:
+    tags: ["v*"]
+
+jobs:
+  tools:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - name: Build installer + settings (x64 and x86)
+        run: |
+          mkdir -p out/x86_64-windows out/i386-windows
+          for a in x86_64:x86_64-windows i686:i386-windows; do
+            cc=${a%%:*}-w64-mingw32-gcc; d=out/${a##*:}
+            $cc -municode -mwindows -O2 -o $d/Win11ShellInstaller.exe installer/Win11ShellInstaller.c -lcomctl32 -lshlwapi -lshell32 -lole32
+            $cc -municode -mwindows -O2 -o $d/Win11Settings.exe settings/Win11Settings.c -ladvapi32
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: tools, path: out }
+
+  explorer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: brunodev85/wine-10.10-custom
+          ref: ${{ inputs.wine_ref || 'main' }}
+          path: wine
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 gcc make flex bison gettext pkg-config
+      - name: Overlay modified sources onto the Wine tree
+        run: |
+          test -f wine-overlay/programs/explorer/systray.c
+          cp -rv wine-overlay/. wine/
+          cd wine && git status --short | head -20   # should list only the modified explorer files
+      - name: Configure (PE build, both architectures)
+        working-directory: wine
+        run: |
+          mkdir ../build && cd ../build
+          ../wine/configure --enable-archs=i386,x86_64 --with-mingw --disable-tests --without-x
+      - name: Build explorer.exe only
+        working-directory: build
+        run: |
+          make -j$(nproc) __tooldeps__
+          make -j$(nproc) programs/explorer/all
+      - name: Collect
+        run: |
+          mkdir -p out/x86_64-windows out/i386-windows
+          find build/programs/explorer -path '*x86_64-windows/explorer.exe' -exec cp {} out/x86_64-windows/ \;
+          find build/programs/explorer -path '*i386-windows/explorer.exe'   -exec cp {} out/i386-windows/ \;
+          ls -R out
+      - uses: actions/upload-artifact@v4
+        with: { name: explorer, path: out }
+
+  package:
+    needs: [tools, explorer]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: tools, path: pkg/payload }
+      - uses: actions/download-artifact@v4
+        with: { name: explorer, path: pkg/payload }
+      - name: Layout
+        run: |
+          cd pkg
+          # installer sits at the top; one copy of each arch lives in payload/
+          cp payload/i386-windows/Win11ShellInstaller.exe .
+          cp payload/x86_64-windows/Win11Settings.exe payload/Win11Settings.exe
+          rm payload/*/Win11ShellInstaller.exe
+          rm -f payload/i386-windows/Win11Settings.exe payload/x86_64-windows/Win11Settings.exe
+          zip -r ../Win11Shell-Winlator.zip .
+      - uses: actions/upload-artifact@v4
+        with: { name: Win11Shell-Winlator, path: Win11Shell-Winlator.zip }
