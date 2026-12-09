@@ -1,0 +1,299 @@
+--- a/programs/explorer/systray.c	2026-12-08 17:21:24.988966911 +0000
++++ b/programs/explorer/systray.c	2026-12-08 17:21:34.245562656 +0000
+@@ -123,6 +123,187 @@
+ static POINT balloon_pos;
+ static HICON start_icon;
+ 
++/* ---- Win11Shell taskbar extension -------------------------------------
++ * Settings live in HKCU\Software\Win11Shell\Taskbar (written by
++ * Win11Settings.exe).  Style: 0 = Windows 11 (centered, icon only),
++ *                             1 = Windows 10 (left aligned, icon + title),
++ *                             2 = classic Wine taskbar (original behaviour).
++ */
++#define W11_STYLE_WIN11   0
++#define W11_STYLE_WIN10   1
++#define W11_STYLE_CLASSIC 2
++#define W11_CLOCK_TIMER   3
++#define W11_MSG_RELOAD    (WM_USER + 2)
++
++static int w11_style = W11_STYLE_WIN11;
++static int w11_dark = 1;
++static int w11_height;
++static int w11_clock_w;
++static COLORREF w11_bg, w11_fg, w11_active_bg, w11_accent;
++
++static DWORD w11_get_dword( HKEY key, const WCHAR *name, DWORD def )
++{
++    DWORD type, val, size = sizeof(val);
++    if (RegQueryValueExW( key, name, NULL, &type, (BYTE *)&val, &size ) || type != REG_DWORD) return def;
++    return val;
++}
++
++static void w11_load_settings(void)
++{
++    HKEY key;
++    DWORD accent = 0x0078d4;
++
++    w11_style = W11_STYLE_WIN11;
++    w11_dark = 1;
++    w11_height = 0;
++    if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"Software\\Win11Shell\\Taskbar", 0, KEY_READ, &key ))
++    {
++        w11_style  = min( w11_get_dword( key, L"Style", W11_STYLE_WIN11 ), W11_STYLE_CLASSIC );
++        w11_dark   = w11_get_dword( key, L"Dark", 1 ) != 0;
++        w11_height = w11_get_dword( key, L"Height", 0 );
++        accent     = w11_get_dword( key, L"Accent", accent ); /* 0xRRGGBB */
++        RegCloseKey( key );
++    }
++    if (w11_height < 24 || w11_height > 96) w11_height = (w11_style == W11_STYLE_WIN10) ? 40 : 48;
++    w11_accent = RGB( (accent >> 16) & 0xff, (accent >> 8) & 0xff, accent & 0xff );
++    if (w11_dark) { w11_bg = RGB( 32, 32, 32 );    w11_fg = RGB( 255, 255, 255 ); w11_active_bg = RGB( 58, 58, 58 ); }
++    else          { w11_bg = RGB( 243, 243, 243 ); w11_fg = RGB( 20, 20, 20 );    w11_active_bg = RGB( 255, 255, 255 ); }
++    w11_clock_w = (w11_style == W11_STYLE_CLASSIC) ? 0 : 84;
++}
++
++static inline BOOL w11_enabled(void) { return enable_taskbar && w11_style != W11_STYLE_CLASSIC; }
++
++/* paint the bar background and the clock */
++static void w11_paint_bar( HWND hwnd )
++{
++    PAINTSTRUCT ps;
++    RECT rc, text;
++    WCHAR time[32], date[32], buf[80];
++    HBRUSH brush;
++    HFONT font, old;
++    NONCLIENTMETRICSW ncm;
++    HDC hdc = BeginPaint( hwnd, &ps );
++
++    GetClientRect( hwnd, &rc );
++    brush = CreateSolidBrush( w11_bg );
++    FillRect( hdc, &rc, brush );
++    DeleteObject( brush );
++
++    GetTimeFormatEx( NULL, TIME_NOSECONDS, NULL, NULL, time, ARRAY_SIZE(time) );
++    GetDateFormatEx( NULL, DATE_SHORTDATE, NULL, NULL, date, ARRAY_SIZE(date), NULL );
++    wsprintfW( buf, L"%s\n%s", time, date );
++
++    ncm.cbSize = sizeof(ncm);
++    SystemParametersInfoW( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 );
++    font = CreateFontIndirectW( &ncm.lfCaptionFont );
++    old = SelectObject( hdc, font );
++    SetBkMode( hdc, TRANSPARENT );
++    SetTextColor( hdc, w11_fg );
++    text = rc;
++    text.right -= 8;
++    text.left = text.right - w11_clock_w + 8;
++    DrawTextW( hdc, buf, -1, &text, DT_RIGHT | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX );
++    SelectObject( hdc, old );
++    DeleteObject( font );
++    EndPaint( hwnd, &ps );
++}
++
++static HICON w11_get_window_icon( HWND hwnd )
++{
++    DWORD_PTR icon = 0;
++    if (!SendMessageTimeoutW( hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &icon ) || !icon)
++        SendMessageTimeoutW( hwnd, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &icon );
++    if (!icon) icon = GetClassLongPtrW( hwnd, GCLP_HICONSM );
++    if (!icon) icon = GetClassLongPtrW( hwnd, GCLP_HICON );
++    return (HICON)icon;
++}
++
++/* original four-pane start mark (drawn with GDI, no external assets) */
++static void w11_draw_start_mark( HDC hdc, int x, int y, int size )
++{
++    int gap = max( 1, size / 12 ), cell = (size - gap) / 2, i;
++    HBRUSH brush = CreateSolidBrush( w11_accent ), old = SelectObject( hdc, brush );
++    HPEN pen = SelectObject( hdc, GetStockObject( NULL_PEN ) );
++    for (i = 0; i < 4; i++)
++    {
++        int cx = x + (i % 2) * (cell + gap), cy = y + (i / 2) * (cell + gap);
++        RoundRect( hdc, cx, cy, cx + cell + 1, cy + cell + 1, 3, 3 );
++    }
++    SelectObject( hdc, pen );
++    SelectObject( hdc, old );
++    DeleteObject( brush );
++}
++
++static void w11_paint_button( const DRAWITEMSTRUCT *dis, struct taskbar_button *win )
++{
++    RECT rc;
++    HBRUSH brush;
++    int isz = GetSystemMetrics( SM_CXSMICON ), pressed = (dis->itemState & ODS_SELECTED) != 0;
++    BOOL win11 = (w11_style == W11_STYLE_WIN11);
++
++    GetClientRect( dis->hwndItem, &rc );
++    brush = CreateSolidBrush( w11_bg );
++    FillRect( dis->hDC, &rc, brush );
++    DeleteObject( brush );
++
++    if (win->hwnd && (win->active || pressed))
++    {
++        RECT hl = rc;
++        if (win11) InflateRect( &hl, -3, -4 );
++        brush = CreateSolidBrush( w11_active_bg );
++        if (win11) { HBRUSH o = SelectObject( dis->hDC, brush ); HPEN p = SelectObject( dis->hDC, GetStockObject( NULL_PEN ) );
++                     RoundRect( dis->hDC, hl.left, hl.top, hl.right, hl.bottom, 8, 8 );
++                     SelectObject( dis->hDC, p ); SelectObject( dis->hDC, o ); }
++        else FillRect( dis->hDC, &hl, brush );
++        DeleteObject( brush );
++    }
++
++    if (!win->hwnd)  /* start button */
++    {
++        int size = min( rc.bottom - rc.top - 20, 20 );
++        if (size < 12) size = 12;
++        w11_draw_start_mark( dis->hDC, (rc.left + rc.right - size) / 2, (rc.top + rc.bottom - size) / 2, size );
++        return;
++    }
++
++    {
++        HICON icon = w11_get_window_icon( win->hwnd );
++        int x = win11 ? (rc.left + rc.right - isz) / 2 : rc.left + 10, y = (rc.top + rc.bottom - isz) / 2;
++        if (icon) DrawIconEx( dis->hDC, x, y, icon, isz, isz, 0, 0, DI_NORMAL );
++
++        if (!win11)  /* Windows 10 mode: caption text next to the icon */
++        {
++            WCHAR title[128];
++            RECT tr = rc;
++            HFONT font, old;
++            NONCLIENTMETRICSW ncm;
++            tr.left = x + isz + 8; tr.right -= 6;
++            GetWindowTextW( win->hwnd, title, ARRAY_SIZE(title) );
++            ncm.cbSize = sizeof(ncm);
++            SystemParametersInfoW( SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0 );
++            font = CreateFontIndirectW( &ncm.lfCaptionFont );
++            old = SelectObject( dis->hDC, font );
++            SetBkMode( dis->hDC, TRANSPARENT );
++            SetTextColor( dis->hDC, w11_fg );
++            DrawTextW( dis->hDC, title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX );
++            SelectObject( dis->hDC, old );
++            DeleteObject( font );
++        }
++
++        /* running indicator: short pill (Win11) or full-width line (Win10) */
++        if (win->visible)
++        {
++            RECT bar = rc;
++            int w = win->active ? (win11 ? 16 : rc.right - rc.left) : (win11 ? 6 : (rc.right - rc.left) / 3);
++            bar.top = bar.bottom - (win11 ? 4 : 3); bar.bottom -= (win11 ? 1 : 0);
++            bar.left = (rc.left + rc.right - w) / 2; bar.right = bar.left + w;
++            brush = CreateSolidBrush( win->active ? w11_accent : RGB( 150, 150, 150 ) );
++            FillRect( dis->hDC, &bar, brush );
++            DeleteObject( brush );
++        }
++    }
++}
++
+ #define MIN_DISPLAYED 8
+ #define ICON_BORDER  2
+ 
+@@ -343,7 +524,7 @@
+ 
+     if (enable_taskbar)
+     {
+-        pos.x = tray_width - icon_cx * (icon->display + 1);
++        pos.x = tray_width - (w11_enabled() ? w11_clock_w : 0) - icon_cx * (icon->display + 1);
+         pos.y = (tray_height - icon_cy) / 2;
+     }
+     else
+@@ -806,12 +987,26 @@
+     struct taskbar_button *win;
+     int pos = 0, count = 0;
+     int width = taskbar_button_width;
+-    int right = tray_width - nb_displayed * icon_cx;
++    int right = tray_width - nb_displayed * icon_cx - (w11_enabled() ? w11_clock_w : 0);
++    int origin = 0, group_w, visible_count = 0;
+     HWND foreground = GetAncestor( GetForegroundWindow(), GA_ROOTOWNER );
+ 
+     if (!enable_taskbar) return;
+     if (!IsWindowVisible( tray_window )) return;
+ 
++    if (w11_enabled())
++    {
++        /* button geometry: square icon buttons (Win11) or wide labelled buttons (Win10) */
++        start_button_width = tray_height;
++        taskbar_button_width = (w11_style == W11_STYLE_WIN11) ? tray_height : 160;
++        width = taskbar_button_width;
++        LIST_FOR_EACH_ENTRY( win, &taskbar_buttons, struct taskbar_button, entry )
++            if (win->hwnd && IsWindowVisible( win->hwnd ) && !GetWindow( win->hwnd, GW_OWNER )) visible_count++;
++        group_w = start_button_width + min( visible_count * width, max( 0, right - start_button_width ));
++        if (w11_style == W11_STYLE_WIN11) origin = max( 0, (tray_width - group_w) / 2 );
++        pos = origin;
++    }
++
+     LIST_FOR_EACH_ENTRY( win, &taskbar_buttons, struct taskbar_button, entry )
+     {
+         if (!win->hwnd)  /* start button */
+@@ -829,6 +1024,7 @@
+     /* shrink buttons if space is tight */
+     if (count && (count * width > right - pos))
+         width = max( taskbar_button_width / 4, (right - pos) / count );
++    if (w11_enabled() && w11_style == W11_STYLE_WIN11 && width < taskbar_button_width) width = taskbar_button_width;
+ 
+     LIST_FOR_EACH_ENTRY( win, &taskbar_buttons, struct taskbar_button, entry )
+     {
+@@ -995,6 +1191,7 @@
+     struct taskbar_button *win = find_taskbar_button( LongToHandle( dis->CtlID ));
+ 
+     if (!win) return;
++    if (w11_enabled()) { w11_paint_button( dis, win ); return; }
+     GetClientRect( dis->hwndItem, &rect );
+     DrawFrameControl( dis->hDC, &rect, DFC_BUTTON, DFCS_BUTTONPUSH | DFCS_ADJUSTRECT |
+                       ((dis->itemState & ODS_SELECTED) ? DFCS_PUSHED : 0 ));
+@@ -1102,8 +1299,16 @@
+     tray_width = GetSystemMetrics( SM_CXSCREEN );
+     tray_height = max( icon_cy, size.cy );
+     start_button_width = size.cx;
+-    SetWindowPos( tray_window, 0, 0, GetSystemMetrics( SM_CYSCREEN ) - tray_height,
+-                  tray_width, tray_height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW );
++    if (w11_enabled())
++    {
++        RECT work;
++        tray_height = w11_height;
++        SetRect( &work, 0, 0, tray_width, GetSystemMetrics( SM_CYSCREEN ) - tray_height );
++        SystemParametersInfoW( SPI_SETWORKAREA, 0, &work, 0 );  /* keep maximized windows above the bar */
++        SetTimer( tray_window, W11_CLOCK_TIMER, 15000, NULL );
++    }
++    SetWindowPos( tray_window, HWND_TOPMOST, 0, GetSystemMetrics( SM_CYSCREEN ) - tray_height,
++                  tray_width, tray_height, SWP_NOACTIVATE | SWP_SHOWWINDOW );
+     sync_taskbar_buttons();
+ }
+ 
+@@ -1147,6 +1352,28 @@
+         paint_taskbar_button( (const DRAWITEMSTRUCT *)lparam );
+         break;
+ 
++    case WM_ERASEBKGND:
++        if (w11_enabled()) return 1;
++        return DefWindowProcW( hwnd, msg, wparam, lparam );
++
++    case WM_PAINT:
++        if (w11_enabled()) { w11_paint_bar( hwnd ); return 0; }
++        return DefWindowProcW( hwnd, msg, wparam, lparam );
++
++    case WM_TIMER:
++        if (wparam == W11_CLOCK_TIMER) { InvalidateRect( hwnd, NULL, FALSE ); return 0; }
++        return DefWindowProcW( hwnd, msg, wparam, lparam );
++
++    case W11_MSG_RELOAD:  /* posted by Win11Settings.exe */
++    {
++        struct taskbar_button *b;
++        w11_load_settings();
++        do_show_systray();
++        LIST_FOR_EACH_ENTRY( b, &taskbar_buttons, struct taskbar_button, entry ) InvalidateRect( b->button, NULL, TRUE );
++        InvalidateRect( hwnd, NULL, TRUE );
++        return 0;
++    }
++
+     case WM_COMMAND:
+         if (HIWORD(wparam) == BN_CLICKED)
+         {
+@@ -1237,6 +1464,7 @@
+     }
+ 
+     no_tray_items = arg_no_tray_items;
++    w11_load_settings();
+ 
+     /* register the systray listener window class */
+     if (!RegisterClassExW( &shell_traywnd_class ))
